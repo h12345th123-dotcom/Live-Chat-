@@ -1,4 +1,5 @@
-import os, json, html, logging, threading, asyncio
+import os, json, html, logging, threading, asyncio, secrets
+from urllib.parse import quote
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from telegram import Update, CopyTextButton, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Markup
 from telegram.constants import ChatMemberStatus as S
@@ -35,6 +36,7 @@ def load():
     d.setdefault("admins", []); d.setdefault("channels", [])
     d.setdefault("users", []); d.setdefault("map", {})
     d.setdefault("settings", {})
+    d.setdefault("deep_links", {})
     for k, v in DEFAULTS.items(): d["settings"].setdefault(k, v)
     if OWNER_ID not in d["admins"]: d["admins"].insert(0, OWNER_ID)
     return d
@@ -148,6 +150,7 @@ def home_kb():
         [Btn("📝 ভেরিফিকেশন মেসেজ", callback_data="adm:jt"), Btn("🎉 স্বাগতম মেসেজ", callback_data="adm:wt")],
         [Btn("🏷 নাম ট্যাগ ও নাম-মেসেজ", callback_data="adm:tg")],
         [Btn("📣 Broadcast", callback_data="adm:bc"), Btn("👮 অ্যাডমিন", callback_data="adm:ad")],
+        [Btn("🔗 Deep Link Generator", callback_data="adm:dl")],
         [Btn("📊 পরিসংখ্যান", callback_data="adm:stats")],
     ])
 
@@ -245,6 +248,26 @@ async def admin_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         a = int(d[2])
         if a != OWNER_ID and a in db["admins"]: db["admins"].remove(a); save()
         await edit(q, "✅ অ্যাডমিন সরানো হয়েছে।", Markup([BACK]))
+    elif act == "dl":
+        rows = [[Btn("➕ নতুন Deep Link তৈরি", callback_data="adm:dlnew")]]
+        for key, item in list(db["deep_links"].items())[-30:]:
+            label = (item.get("label") or item.get("text", ""))[:24].replace("\\n", " ")
+            rows.append([Btn(f"🗑 {label or key}", callback_data=f"adm:dldel:{key}")])
+        rows.append(BACK)
+        desc = "লিংকে ক্লিক করলে বটের চ্যাটে নির্ধারিত লেখা Draft হিসেবে বসবে; ইউজার Send করবে।"
+        await edit(q, "🔗 Deep Link Generator\\n\\n" + desc +
+                   ("\\n\\nমুছতে কোনো লেখা নির্বাচন করুন।" if db["deep_links"] else "\\n\\nএখনো কোনো লিংক তৈরি হয়নি।"),
+                   Markup(rows))
+    elif act == "dlnew":
+        ctx.user_data["state"] = "deep_link_text"
+        await edit(q, "📝 যে লেখাটি ইউজারের মেসেজ বক্সে বসাতে চান সেটি পাঠান।\\n"
+                      "লেখা পাঠালে একটি Deep Link তৈরি হবে।\\nবাতিল: /admin")
+    elif act == "dldel":
+        db["deep_links"].pop(d[2], None)
+        save()
+        await edit(q, "🗑 Deep Link মুছে ফেলা হয়েছে。",
+                   Markup([[Btn("⬅️ Deep Link তালিকা", callback_data="adm:dl")],
+                           [Btn("🏠 অ্যাডমিন প্যানেল", callback_data="adm:home")]]))
     elif act == "stats":
         await edit(q, f"📊 ইউজার: {len(db['users'])}\n👮 অ্যাডমিন: {len(db['admins'])}\n"
                       f"📢 চ্যানেল: {len(db['channels'])}", Markup([BACK]))
@@ -273,6 +296,23 @@ async def admin_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         i = int(state[7:])
         if i < len(db["channels"]): db["channels"][i]["text"] = text; save()
         await msg.reply_text("✅ বাটনের লেখা পরিবর্তন হয়েছে। /admin")
+    elif state == "deep_link_text":
+        if not text.strip():
+            return await msg.reply_text("❌ খালি লেখা দেওয়া যাবে না। আবার লিখুন অথবা /admin দিয়ে বাতিল করুন।")
+        key = secrets.token_urlsafe(5).replace("-", "").replace("_", "")[:8]
+        db["deep_links"][key] = {"text": text, "label": text[:40]}
+        save()
+        bot_username = (await ctx.bot.get_me()).username
+        link = f"https://t.me/{bot_username}?text={quote(text, safe='')}"
+        await msg.reply_text(
+            "✅ Deep Link তৈরি হয়েছে!\\n\\n"
+            "লিংক খুললে বটের চ্যাটে লেখাটি Draft হিসেবে বসবে। ইউজার নিজে Send করবে।\\n\\n"
+            f"{link}\\n\\n"
+            "নোট: Telegram-এর Draft Text লিংক সমর্থন অ্যাপ/ক্লায়েন্টের ভার্সন অনুযায়ী ভিন্ন হতে পারে।",
+            disable_web_page_preview=True
+        )
+        ctx.user_data.pop("state", None)
+        return
     elif state == "add_channel":
         ref = text.strip()
         fo = msg.forward_origin
