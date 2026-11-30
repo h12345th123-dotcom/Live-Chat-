@@ -35,6 +35,8 @@ def load():
         d = {}
     d.setdefault("admins", []); d.setdefault("channels", [])
     d.setdefault("users", []); d.setdefault("map", {})
+    d.setdefault("banned_users", [])
+    d.setdefault("user_profiles", {})
     d.setdefault("settings", {})
     d.setdefault("deep_links", {})
     for k, v in DEFAULTS.items(): d["settings"].setdefault(k, v)
@@ -48,6 +50,17 @@ save()
 
 def cfg(k): return db["settings"][k]
 def is_admin(uid): return uid in db["admins"]
+
+def is_banned(uid): return uid in db["banned_users"]
+
+def remember_user(user):
+    """ইউজারের নাম ও username সংরক্ষণ করে, যাতে Ban তালিকায় দেখানো যায়।"""
+    if not user:
+        return
+    db.setdefault("user_profiles", {})[str(user.id)] = {
+        "name": user.full_name or "নাম নেই",
+        "username": user.username or ""
+    }
 
 def mk(text, style=None, **kw):
     """রঙিন বাটন (Bot API 9.4+)"""
@@ -100,12 +113,18 @@ async def send_welcome(msg, user):
 # ---------- ইউজার ----------
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = update.effective_user
+    remember_user(u); save()
+    if is_banned(u.id):
+        return await update.effective_message.reply_text("⛔ আপনার বট ব্যবহারের অনুমতি বন্ধ করা হয়েছে।")
     if u.id not in db["users"]: db["users"].append(u.id); save()
     if await is_member(ctx.bot, u.id): await send_welcome(update.effective_message, u)
     else: await send_join(update, u)
 
 async def verify_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query; u = q.from_user
+    remember_user(u); save()
+    if is_banned(u.id):
+        return await q.answer("⛔ আপনার বট ব্যবহারের অনুমতি বন্ধ করা হয়েছে।", show_alert=True)
     if await is_member(ctx.bot, u.id):
         await q.answer()
         text, copy_row = render(cfg("welcome_text"), u)
@@ -127,6 +146,9 @@ def remember(admin_id, msg_id, uid):
 
 async def user_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg, u = update.effective_message, update.effective_user
+    remember_user(u); save()
+    if is_banned(u.id):
+        return await msg.reply_text("⛔ আপনার বট ব্যবহারের অনুমতি বন্ধ করা হয়েছে।")
     if not await is_member(ctx.bot, u.id): return await send_join(update, u)
     if u.id not in db["users"]: db["users"].append(u.id)
     uname = f"@{u.username}" if u.username else "নেই"
@@ -151,6 +173,7 @@ def home_kb():
         [Btn("🏷 নাম ট্যাগ ও নাম-মেসেজ", callback_data="adm:tg")],
         [Btn("📣 Broadcast", callback_data="adm:bc"), Btn("👮 অ্যাডমিন", callback_data="adm:ad")],
         [Btn("🔗 Deep Link Generator", callback_data="adm:dl")],
+        [Btn("🚫 ইউজার ব্যান / আনব্যান", callback_data="adm:ban")],
         [Btn("📊 পরিসংখ্যান", callback_data="adm:stats")],
     ])
 
@@ -268,6 +291,43 @@ async def admin_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await edit(q, "🗑 Deep Link মুছে ফেলা হয়েছে。",
                    Markup([[Btn("⬅️ Deep Link তালিকা", callback_data="adm:dl")],
                            [Btn("🏠 অ্যাডমিন প্যানেল", callback_data="adm:home")]]))
+    elif act == "ban":
+        rows = [[Btn("🚫 ইউজার ব্যান করুন", callback_data="adm:banadd")],
+                [Btn("♻️ ব্যান তুলে দিন", callback_data="adm:banlist")],
+                [Btn("⬅️ ফিরে যান", callback_data="adm:home")]]
+        await edit(q, f"🚫 User Ban / Unban\\nবর্তমানে ব্যান: {len(db['banned_users'])} জন",
+                   Markup(rows))
+    elif act == "banadd":
+        ctx.user_data["state"] = "ban_user"
+        await edit(q, "যে ইউজারকে ব্যান করতে চান তার Telegram User ID পাঠান।\\n"
+                      "শুধু সংখ্যার ID দিন।\\nবাতিল: /admin")
+    elif act == "banlist":
+        banned = list(db["banned_users"])
+        if not banned:
+            return await edit(q, "কোনো ব্যান করা ইউজার নেই।",
+                              Markup([[Btn("⬅️ ফিরে যান", callback_data="adm:ban")]]))
+        profiles = db.get("user_profiles", {})
+        details = []
+        rows = []
+        for uid in banned[:40]:
+            profile = profiles.get(str(uid), {})
+            name = profile.get("name") or "নাম পাওয়া যায়নি"
+            username = profile.get("username") or ""
+            uname_text = f"@{username}" if username else "Username নেই"
+            details.append(f"👤 {name}\n🔗 {uname_text}\n🆔 {uid}")
+            rows.append([Btn(f"♻️ আনব্যান: {uid}", callback_data=f"adm:unban:{uid}")])
+        rows.append([Btn("⬅️ ফিরে যান", callback_data="adm:ban")])
+        await edit(q, "🚫 ব্যান তালিকা (সর্বোচ্চ ৪০ জন)\n\n" +
+                   "\n\n".join(details) +
+                   "\n\n♻️ আনব্যান করতে নিচের ID বাটনে চাপ দিন:", Markup(rows))
+    elif act == "unban":
+        uid = int(d[2])
+        if uid in db["banned_users"]:
+            db["banned_users"].remove(uid)
+            save()
+        await edit(q, f"✅ User {uid} আনব্যান করা হয়েছে।",
+                   Markup([[Btn("⬅️ Ban / Unban", callback_data="adm:ban")],
+                           [Btn("🏠 অ্যাডমিন প্যানেল", callback_data="adm:home")]]))
     elif act == "stats":
         await edit(q, f"📊 ইউজার: {len(db['users'])}\n👮 অ্যাডমিন: {len(db['admins'])}\n"
                       f"📢 চ্যানেল: {len(db['channels'])}", Markup([BACK]))
@@ -296,6 +356,34 @@ async def admin_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         i = int(state[7:])
         if i < len(db["channels"]): db["channels"][i]["text"] = text; save()
         await msg.reply_text("✅ বাটনের লেখা পরিবর্তন হয়েছে। /admin")
+    elif state == "ban_user":
+        value = text.strip()
+        if not value.isdigit():
+            return await msg.reply_text("❌ সঠিক সংখ্যার Telegram User ID দিন।")
+        target = int(value)
+        if target == OWNER_ID or target in db["admins"]:
+            return await msg.reply_text("❌ Owner বা Admin-কে এই প্যানেল থেকে ব্যান করা যাবে না।")
+        if target not in db["banned_users"]:
+            db["banned_users"].append(target)
+        # আগে থেকে পরিচিত না হলে Telegram থেকে তথ্য আনার চেষ্টা; ব্যর্থ হলে ID সংরক্ষিত থাকবে।
+        if str(target) not in db.get("user_profiles", {}):
+            try:
+                chat = await ctx.bot.get_chat(target)
+                db["user_profiles"][str(target)] = {
+                    "name": chat.full_name or "নাম পাওয়া যায়নি",
+                    "username": chat.username or ""
+                }
+            except TelegramError:
+                pass
+        save()
+        profile = db.get("user_profiles", {}).get(str(target), {})
+        display_name = profile.get("name") or "নাম পাওয়া যায়নি"
+        display_username = f"@{profile['username']}" if profile.get("username") else "Username নেই"
+        await msg.reply_text(
+            f"🚫 ইউজার ব্যান করা হয়েছে।\\n👤 {display_name}\\n🔗 {display_username}\\n🆔 {target}"
+            f"\\nসে আর বট ব্যবহার বা মেসেজ পাঠাতে পারবে।\\n/admin"
+        )
+        ctx.user_data.pop("state", None)
     elif state == "deep_link_text":
         if not text.strip():
             return await msg.reply_text("❌ খালি লেখা দেওয়া যাবে না। আবার লিখুন অথবা /admin দিয়ে বাতিল করুন।")
