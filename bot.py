@@ -1,464 +1,614 @@
-import os, json, html, logging, threading, asyncio, secrets
-from urllib.parse import quote
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from telegram import Update, CopyTextButton, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Markup
-from telegram.constants import ChatMemberStatus as S
-from telegram.error import Forbidden, TelegramError
-from telegram.ext import (Application, CommandHandler, MessageHandler, CallbackQueryHandler,
-                          ChatJoinRequestHandler, ContextTypes, filters)
+import asyncio
+import html
+import logging
+import os
+import random
+import re
+from dotenv import load_dotenv
+from telegram import (
+    Update, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
+    ReplyKeyboardMarkup
+)
+from telegram.constants import ChatType, ParseMode
+from telegram.ext import (
+    Application, CommandHandler, CallbackQueryHandler, MessageHandler,
+    ChatJoinRequestHandler, ChatMemberHandler, ContextTypes, filters
+)
+from database import DB
 
-TOKEN = os.getenv("BOT_TOKEN", "")
-OWNER_ID = int(os.getenv("OWNER_ID", "8350956429"))
-DB_FILE = "data.json"
-logging.basicConfig(level=logging.INFO)
-log = logging.getLogger("bot")
+load_dotenv()
+TOKEN = os.getenv("BOT_TOKEN", "").strip()
+OWNER_IDS = {int(v) for v in os.getenv("OWNER_IDS", "").split(",") if v.strip().isdigit()}
+DB = DB(os.getenv("DB_PATH", "bot.sqlite3"))
+LOG = logging.getLogger("th_security_admin")
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"),
+                    format="%(asctime)s %(levelname)s %(message)s")
 
-DEFAULTS = {
-    "vb_text": "✅ ভেরিফাই",
-    "vb_style": "success",
-    "join_text": "👋 হ্যালো, {name}!\n\nবট ব্যবহার করতে নিচের চ্যানেলগুলোতে জয়েন করে ভেরিফাই বাটন চাপুন।",
-    "tag": "➤𝒯𝐻™",
-    "note_text": "💡 আপনার নামের শুরু ও শেষে {tag} যোগ করুন। না করলেও বট চলবে।\n\nনতুন নাম (ট্যাপ করলেই কপি হবে):\n{newname}",
-    "welcome_text": "🎉 স্বাগতম, {name}!\n\nভেরিফিকেশন সম্পন্ন হয়েছে। এখন যা লিখবেন সরাসরি অ্যাডমিনের কাছে যাবে।",
-}
-LABELS = {"vb_text": "ভেরিফাই বাটনের লেখা", "join_text": "ভেরিফিকেশন মেসেজ (চ্যানেলের উপরের লেখা)",
-          "welcome_text": "স্বাগতম মেসেজ",
-          "tag": "নাম ট্যাগ (শুরু ও শেষে বসবে; বন্ধ করতে - পাঠান)",
-          "note_text": "নাম ট্যাগের মেসেজ"}
-STYLES = {"primary": "🟦 নীল", "success": "🟩 সবুজ", "danger": "🟥 লাল", "none": "⬜ ডিফল্ট"}
+LINK_RE = re.compile(r"(?i)(https?://|www\.|t\.me/|telegram\.me/|telegram\.dog/|"
+                     r"bit\.ly/|tinyurl\.com/|discord\.gg/)")
+EMOJIS = ["✨", "🌸", "🔥", "💫", "🌟", "💎", "🦋", "❤️", "⚡", "🎯"]
+def main_menu():
+    labels = [
+        DB.get_config("menu_add_group", "➕ Add Group"),
+        DB.get_config("menu_add_channel", "➕ Add Channel"),
+        DB.get_config("menu_usage", "◑ Bot Usage"),
+        DB.get_config("menu_support", "📞 24/7 Support"),
+    ]
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton(labels[0]), KeyboardButton(labels[1])],
+         [KeyboardButton(labels[2]), KeyboardButton(labels[3])]],
+        resize_keyboard=True
+    )
 
-# ---------- ডাটাবেস (JSON) ----------
-def load():
+def extra_admin_ids():
+    raw = DB.get_config("extra_admin_ids", "")
+    return {int(x) for x in raw.split(",") if x.strip().isdigit()}
+
+def is_root(uid): return uid in OWNER_IDS
+def is_owner(uid): return uid in OWNER_IDS or uid in extra_admin_ids()
+
+def save_extra_admins(ids):
+    DB.set_config("extra_admin_ids", ",".join(str(x) for x in sorted(ids)))
+
+async def chat_admin(chat_id, user_id, context):
     try:
-        with open(DB_FILE, encoding="utf-8") as f: d = json.load(f)
+        m = await context.bot.get_chat_member(chat_id, user_id)
+        return m.status in ("administrator", "creator")
     except Exception:
-        d = {}
-    d.setdefault("admins", []); d.setdefault("channels", [])
-    d.setdefault("users", []); d.setdefault("map", {})
-    d.setdefault("banned_users", [])
-    d.setdefault("user_profiles", {})
-    d.setdefault("settings", {})
-    d.setdefault("deep_links", {})
-    for k, v in DEFAULTS.items(): d["settings"].setdefault(k, v)
-    if OWNER_ID not in d["admins"]: d["admins"].insert(0, OWNER_ID)
-    return d
+        return False
 
-db = load()
-def save():
-    with open(DB_FILE, "w", encoding="utf-8") as f: json.dump(db, f, ensure_ascii=False)
-save()
+async def verified(uid, context):
+    channel = DB.get_config("verify_channel", "")
+    if not channel:
+        return True
+    try:
+        m = await context.bot.get_chat_member(channel, uid)
+        return m.status in ("member", "administrator", "creator")
+    except Exception:
+        return False
 
-def cfg(k): return db["settings"][k]
-def is_admin(uid): return uid in db["admins"]
+def verification_markup():
+    channel = DB.get_config("verify_channel", "")
+    join_url = DB.get_config("verify_link", "")
+    rows = []
+    if channel and join_url:
+        rows.append([InlineKeyboardButton(DB.get_config("verify_button", "Join Channel"), url=join_url)])
+    rows.append([InlineKeyboardButton("✅ Verify", callback_data="verify")])
+    return InlineKeyboardMarkup(rows)
 
-def is_banned(uid): return uid in db["banned_users"]
-
-def remember_user(user):
-    """ইউজারের নাম ও username সংরক্ষণ করে, যাতে Ban তালিকায় দেখানো যায়।"""
-    if not user:
-        return
-    db.setdefault("user_profiles", {})[str(user.id)] = {
-        "name": user.full_name or "নাম নেই",
-        "username": user.username or ""
-    }
-
-def mk(text, style=None, **kw):
-    """রঙিন বাটন (Bot API 9.4+)"""
-    if style in ("primary", "success", "danger"):
-        return Btn(text, style=style, **kw)
-    return Btn(text, **kw)
-
-# ---------- হেল্পার ----------
-async def is_member(bot, uid):
-    for ch in db["channels"]:
-        try:
-            m = await bot.get_chat_member(ch["id"], uid)
-            if m.status not in (S.MEMBER, S.ADMINISTRATOR, S.OWNER, S.RESTRICTED):
-                return False
-        except TelegramError as e:
-            log.warning("চ্যানেল চেক ব্যর্থ %s: %s (বটকে চ্যানেলে অ্যাডমিন করুন)", ch["id"], e)
-    return True
-
-def esc(t): return html.escape(t or "")
-
-def fill(text, user): return text.replace("{name}", user.full_name or "")
-
-def render(base, user):
-    """বেস টেক্সট + (ট্যাগ না থাকলে) নাম-নোট। রিটার্ন: (html_text, copy_button_row বা None)"""
-    out = esc(fill(base, user)); copy_row = None
-    tag = (cfg("tag") or "").strip()
-    if tag and tag not in (user.full_name or ""):
-        newname = f"{tag} {user.full_name} {tag}"
-        note = (esc(cfg("note_text")).replace("{tag}", esc(tag)).replace("{name}", esc(user.full_name))
-                .replace("{newname}", f"<code>{esc(newname)}</code>"))
-        out += "\n\n" + note
-        copy_row = [Btn("📋 নতুন নাম কপি করুন", copy_text=CopyTextButton(text=newname[:256]))]
-    return out, copy_row
-
-async def edit(q, text, kb=None, html_mode=False):
-    try: await q.edit_message_text(text, reply_markup=kb, parse_mode="HTML" if html_mode else None)
-    except TelegramError: pass
-
-async def send_join(update, user):
-    text, copy_row = render(cfg("join_text"), user)
-    rows = [[mk(c.get("text") or f"📢 {c['title']}", c.get("style"), url=c["link"])] for c in db["channels"]]
-    if copy_row: rows.append(copy_row)
-    rows.append([mk(cfg("vb_text"), cfg("vb_style"), callback_data="verify")])
-    await update.effective_message.reply_text(text, reply_markup=Markup(rows), parse_mode="HTML")
-
-async def send_welcome(msg, user):
-    text, copy_row = render(cfg("welcome_text"), user)
-    await msg.reply_text(text, parse_mode="HTML", reply_markup=Markup([copy_row]) if copy_row else None)
-
-# ---------- ইউজার ----------
-async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    u = update.effective_user
-    remember_user(u); save()
-    if is_banned(u.id):
-        return await update.effective_message.reply_text("⛔ আপনার বট ব্যবহারের অনুমতি বন্ধ করা হয়েছে।")
-    if u.id not in db["users"]: db["users"].append(u.id); save()
-    if await is_member(ctx.bot, u.id): await send_welcome(update.effective_message, u)
-    else: await send_join(update, u)
-
-async def verify_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query; u = q.from_user
-    remember_user(u); save()
-    if is_banned(u.id):
-        return await q.answer("⛔ আপনার বট ব্যবহারের অনুমতি বন্ধ করা হয়েছে।", show_alert=True)
-    if await is_member(ctx.bot, u.id):
-        await q.answer()
-        text, copy_row = render(cfg("welcome_text"), u)
-        await edit(q, text, Markup([copy_row]) if copy_row else None, html_mode=True)
+async def send_verification(update, context):
+    text = DB.get_config("verify_text", "🔒 বট ব্যবহার করতে প্রথমে আমাদের চ্যানেলে Join করুন।")
+    if update.callback_query:
+        await update.callback_query.message.reply_text(text, reply_markup=verification_markup())
     else:
-        await q.answer("❌ আপনি এখনো সব চ্যানেলে জয়েন করেননি!", show_alert=True)
+        await update.effective_message.reply_text(text, reply_markup=verification_markup())
 
-async def join_request(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """প্রাইভেট চ্যানেলের জয়েন রিকোয়েস্ট অটো একসেপ্ট"""
-    r = update.chat_join_request
-    if any(c["id"] == r.chat.id for c in db["channels"]):
-        try: await r.approve()
-        except TelegramError as e: log.warning("approve ব্যর্থ: %s", e)
+async def send_home(chat_id, user, context):
+    welcome = DB.get_config("welcome_text", "স্বাগতম! TH Security & Admin Bot ব্যবহার করার জন্য ধন্যবাদ।")
+    photos = await context.bot.get_user_profile_photos(user.id, limit=1)
+    if photos.total_count:
+        await context.bot.send_photo(chat_id, photos.photos[0][-1].file_id,
+                                     caption=welcome, reply_markup=main_menu())
+    else:
+        await context.bot.send_message(chat_id, welcome, reply_markup=main_menu())
 
-def remember(admin_id, msg_id, uid):
-    db["map"][f"{admin_id}:{msg_id}"] = uid
-    if len(db["map"]) > 20000:
-        for k in list(db["map"])[:5000]: db["map"].pop(k, None)
+async def gate(update, context):
+    uid = update.effective_user.id
+    if DB.is_banned(uid):
+        await update.effective_message.reply_text("⛔ আপনার Bot access বন্ধ করা হয়েছে।")
+        return False
+    DB.save_user(uid, update.effective_user.username, update.effective_user.first_name)
+    if is_owner(uid) or await verified(uid, context):
+        return True
+    await send_verification(update, context)
+    return False
 
-async def user_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    msg, u = update.effective_message, update.effective_user
-    remember_user(u); save()
-    if is_banned(u.id):
-        return await msg.reply_text("⛔ আপনার বট ব্যবহারের অনুমতি বন্ধ করা হয়েছে।")
-    if not await is_member(ctx.bot, u.id): return await send_join(update, u)
-    if u.id not in db["users"]: db["users"].append(u.id)
-    uname = f"@{u.username}" if u.username else "নেই"
-    header = f"📩 নতুন মেসেজ\n👤 {u.full_name}\n🆔 {u.id}\n🔗 {uname}\n\n↩️ রিপ্লাই দিতে এই মেসেজ বা নিচের মেসেজে Reply করুন"
-    for a in db["admins"]:
-        try:
-            h = await ctx.bot.send_message(a, header)
-            c = await msg.copy(a)
-            remember(a, h.message_id, u.id); remember(a, c.message_id, u.id)
-        except TelegramError as e:
-            log.warning("অ্যাডমিন %s কে পাঠানো যায়নি: %s", a, e)
-    save()  # ইউজারকে কিছু বলা হয় না (ইচ্ছাকৃত)
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await gate(update, context): return
+    await send_home(update.effective_chat.id, update.effective_user, context)
 
-# ---------- অ্যাডমিন প্যানেল ----------
-BACK = [Btn("⬅️ ফিরে যান", callback_data="adm:home")]
-
-def home_kb():
-    return Markup([
-        [Btn("🔐 ভেরিফাই বাটন (লেখা/রঙ)", callback_data="adm:vb")],
-        [Btn("📢 ভেরিফাই চ্যানেল ম্যানেজ", callback_data="adm:ch")],
-        [Btn("📝 ভেরিফিকেশন মেসেজ", callback_data="adm:jt"), Btn("🎉 স্বাগতম মেসেজ", callback_data="adm:wt")],
-        [Btn("🏷 নাম ট্যাগ ও নাম-মেসেজ", callback_data="adm:tg")],
-        [Btn("📣 Broadcast", callback_data="adm:bc"), Btn("👮 অ্যাডমিন", callback_data="adm:ad")],
-        [Btn("🔗 Deep Link Generator", callback_data="adm:dl")],
-        [Btn("🚫 ইউজার ব্যান / আনব্যান", callback_data="adm:ban")],
-        [Btn("📊 পরিসংখ্যান", callback_data="adm:stats")],
-    ])
-
-def color_kb(target, back_cb):
-    rows = [[mk(label, st if st != "none" else None, callback_data=f"adm:colset:{target}:{st}")]
-            for st, label in STYLES.items()]
-    rows.append([Btn("⬅️ ফিরে যান", callback_data=back_cb)])
-    return Markup(rows)
-
-async def admin_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id): return
-    ctx.user_data.pop("state", None)
-    await update.effective_message.reply_text("🛠 অ্যাডমিন প্যানেল", reply_markup=home_kb())
-
-async def ask_text(q, ctx, state, title, current):
-    ctx.user_data["state"] = state
-    hint = ("\n(লেখায় {name} = ইউজারের নাম)" if "tag" not in state else "")
-    if state == "set:note_text": hint = "\n(ব্যবহার করুন: {tag} = ট্যাগ, {newname} = নতুন নাম যা ট্যাপে কপি হবে, {name} = আসল নাম)"
-    if state == "set:tag": hint = "\n(যেকোনো শব্দ/ইমোজি দিতে পারেন, যেমন hsgk। ট্যাগ বন্ধ করতে - পাঠান)"
-    await edit(q, f"✏️ {title}\n\nবর্তমান:\n{current}\n\nনতুন লেখা পাঠান।{hint}\nবাতিল: /admin")
-
-async def admin_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def verify_cb(update, context):
     q = update.callback_query
-    if not is_admin(q.from_user.id): return await q.answer("অনুমতি নেই", show_alert=True)
     await q.answer()
-    d = q.data.split(":"); act = d[1]
-    ctx.user_data.pop("state", None)
+    if is_owner(q.from_user.id) or await verified(q.from_user.id, context):
+        await q.message.reply_text("✅ Verification successful!")
+        await send_home(q.message.chat_id, q.from_user, context)
+    else:
+        await q.answer("আপনি এখনো চ্যানেলে Join করেননি।", show_alert=True)
 
-    if act == "home":
-        await edit(q, "🛠 অ্যাডমিন প্যানেল", home_kb())
-    # --- ভেরিফাই বাটন ---
-    elif act == "vb":
-        await edit(q, f"🔐 ভেরিফাই বাটন\nলেখা: {cfg('vb_text')}\nরঙ: {STYLES.get(cfg('vb_style'), STYLES['none'])}",
-                   Markup([[Btn("✏️ লেখা পরিবর্তন", callback_data="adm:set:vb_text")],
-                           [Btn("🎨 রঙ পরিবর্তন", callback_data="adm:colpick:v")], BACK]))
-    elif act == "set":
-        k = d[2]; await ask_text(q, ctx, f"set:{k}", LABELS[k], cfg(k))
-    elif act == "tg":
-        await edit(q, f"🏷 নাম ট্যাগ: {cfg('tag') or '(বন্ধ)'}\n\nনাম-মেসেজ:\n{cfg('note_text')}\n\n"
-                      "বট ইউজারের নামের শুরু ও শেষে ট্যাগ বসিয়ে নতুন নাম দেখায় (ট্যাপ করলে কপি হয়)।",
-                   Markup([[Btn("✏️ ট্যাগ পরিবর্তন", callback_data="adm:set:tag")],
-                           [Btn("📝 নাম-মেসেজ পরিবর্তন", callback_data="adm:set:note_text")], BACK]))
-    elif act == "jt": await ask_text(q, ctx, "set:join_text", LABELS["join_text"], cfg("join_text"))
-    elif act == "wt": await ask_text(q, ctx, "set:welcome_text", LABELS["welcome_text"], cfg("welcome_text"))
-    # --- রঙ ---
-    elif act == "colpick":
-        t = d[2]; await edit(q, "🎨 রঙ বেছে নিন:", color_kb(t, "adm:vb" if t == "v" else f"adm:chv:{t[1:]}"))
-    elif act == "colset":
-        t, st = d[2], d[3]; st = None if st == "none" else st
-        if t == "v":
-            db["settings"]["vb_style"] = st; save()
-            await edit(q, "✅ রঙ পরিবর্তন হয়েছে।", Markup([[Btn("⬅️ ফিরে যান", callback_data="adm:vb")]]))
-        else:
-            i = int(t[1:])
-            if i < len(db["channels"]): db["channels"][i]["style"] = st; save()
-            await edit(q, "✅ রঙ পরিবর্তন হয়েছে।", Markup([[Btn("⬅️ ফিরে যান", callback_data=f"adm:chv:{i}")]]))
-    # --- চ্যানেল ---
-    elif act == "ch":
-        rows = [[Btn(f"📢 {c['title']} {'🔒' if c.get('private') else '🌐'}", callback_data=f"adm:chv:{i}")]
-                for i, c in enumerate(db["channels"])]
-        rows.append([Btn("➕ চ্যানেল যোগ", callback_data="adm:chadd")]); rows.append(BACK)
-        await edit(q, "📢 ভেরিফাই চ্যানেল (🔒 প্রাইভেট, 🌐 পাবলিক):" if db["channels"] else "কোনো চ্যানেল নেই।", Markup(rows))
-    elif act == "chv":
-        i = int(d[2]); c = db["channels"][i]
-        await edit(q, f"📢 {c['title']}\nবাটনের লেখা: {c.get('text') or '📢 ' + c['title']}\n"
-                      f"রঙ: {STYLES.get(c.get('style') or 'none')}",
-                   Markup([[Btn("✏️ বাটনের লেখা", callback_data=f"adm:chtext:{i}")],
-                           [Btn("🎨 বাটনের রঙ", callback_data=f"adm:colpick:c{i}")],
-                           [Btn("🗑 চ্যানেল মুছুন", callback_data=f"adm:chdel:{i}")],
-                           [Btn("⬅️ ফিরে যান", callback_data="adm:ch")]]))
-    elif act == "chtext":
-        i = int(d[2]); await ask_text(q, ctx, f"chtext:{i}", "চ্যানেল জয়েন বাটনের লেখা",
-                                      db["channels"][i].get("text") or db["channels"][i]["title"])
-    elif act == "chadd":
-        ctx.user_data["state"] = "add_channel"
-        await edit(q, "চ্যানেল যোগ করতে এর যেকোনো একটি পাঠান:\n• পাবলিক: @username\n• প্রাইভেট: চ্যানেলের আইডি (-100...) "
-                      "অথবা চ্যানেলের যেকোনো মেসেজ ফরওয়ার্ড করুন\n\n⚠️ আগে বটকে চ্যানেলে অ্যাডমিন করুন "
-                      "(প্রাইভেটে 'Invite Users' পারমিশন লাগবে)।\nবাতিল: /admin")
-    elif act == "chdel":
-        i = int(d[2])
-        if i < len(db["channels"]): db["channels"].pop(i); save()
-        await edit(q, "✅ মুছে ফেলা হয়েছে।", Markup([[Btn("⬅️ ফিরে যান", callback_data="adm:ch")]]))
-    # --- অন্যান্য ---
-    elif act == "bc":
-        ctx.user_data["state"] = "broadcast"
-        await edit(q, f"📣 যে মেসেজটি সবাইকে পাঠাতে চান সেটি পাঠান ({len(db['users'])} জন ইউজার)।\nবাতিল: /admin")
-    elif act == "ad":
-        rows = [[Btn(f"🗑 {a}", callback_data=f"adm:addel:{a}")] for a in db["admins"] if a != OWNER_ID]
-        rows.append([Btn("➕ অ্যাডমিন যোগ", callback_data="adm:adadd")]); rows.append(BACK)
-        await edit(q, "👮 অ্যাডমিন তালিকা:\n" + "\n".join(f"• {a}" for a in db["admins"]), Markup(rows))
-    elif act == "adadd":
-        ctx.user_data["state"] = "add_admin"
-        await edit(q, "নতুন অ্যাডমিনের টেলিগ্রাম ইউজার আইডি (সংখ্যা) পাঠান।\n(সে বটে একবার /start দিলে ভালো)\nবাতিল: /admin")
-    elif act == "addel":
-        a = int(d[2])
-        if a != OWNER_ID and a in db["admins"]: db["admins"].remove(a); save()
-        await edit(q, "✅ অ্যাডমিন সরানো হয়েছে।", Markup([BACK]))
-    elif act == "dl":
-        rows = [[Btn("➕ নতুন Deep Link তৈরি", callback_data="adm:dlnew")]]
-        for key, item in list(db["deep_links"].items())[-30:]:
-            label = (item.get("label") or item.get("text", ""))[:24].replace("\\n", " ")
-            rows.append([Btn(f"🗑 {label or key}", callback_data=f"adm:dldel:{key}")])
-        rows.append(BACK)
-        desc = "লিংকে ক্লিক করলে বটের চ্যাটে নির্ধারিত লেখা Draft হিসেবে বসবে; ইউজার Send করবে।"
-        await edit(q, "🔗 Deep Link Generator\\n\\n" + desc +
-                   ("\\n\\nমুছতে কোনো লেখা নির্বাচন করুন।" if db["deep_links"] else "\\n\\nএখনো কোনো লিংক তৈরি হয়নি।"),
-                   Markup(rows))
-    elif act == "dlnew":
-        ctx.user_data["state"] = "deep_link_text"
-        await edit(q, "📝 যে লেখাটি ইউজারের মেসেজ বক্সে বসাতে চান সেটি পাঠান।\\n"
-                      "লেখা পাঠালে একটি Deep Link তৈরি হবে।\\nবাতিল: /admin")
-    elif act == "dldel":
-        db["deep_links"].pop(d[2], None)
-        save()
-        await edit(q, "🗑 Deep Link মুছে ফেলা হয়েছে。",
-                   Markup([[Btn("⬅️ Deep Link তালিকা", callback_data="adm:dl")],
-                           [Btn("🏠 অ্যাডমিন প্যানেল", callback_data="adm:home")]]))
-    elif act == "ban":
-        rows = [[Btn("🚫 ইউজার ব্যান করুন", callback_data="adm:banadd")],
-                [Btn("♻️ ব্যান তুলে দিন", callback_data="adm:banlist")],
-                [Btn("⬅️ ফিরে যান", callback_data="adm:home")]]
-        await edit(q, f"🚫 User Ban / Unban\\nবর্তমানে ব্যান: {len(db['banned_users'])} জন",
-                   Markup(rows))
-    elif act == "banadd":
-        ctx.user_data["state"] = "ban_user"
-        await edit(q, "যে ইউজারকে ব্যান করতে চান তার Telegram User ID পাঠান।\\n"
-                      "শুধু সংখ্যার ID দিন।\\nবাতিল: /admin")
-    elif act == "banlist":
-        banned = list(db["banned_users"])
-        if not banned:
-            return await edit(q, "কোনো ব্যান করা ইউজার নেই।",
-                              Markup([[Btn("⬅️ ফিরে যান", callback_data="adm:ban")]]))
-        profiles = db.get("user_profiles", {})
-        details = []
-        rows = []
-        for uid in banned[:40]:
-            profile = profiles.get(str(uid), {})
-            name = profile.get("name") or "নাম পাওয়া যায়নি"
-            username = profile.get("username") or ""
-            uname_text = f"@{username}" if username else "Username নেই"
-            details.append(f"👤 {name}\n🔗 {uname_text}\n🆔 {uid}")
-            rows.append([Btn(f"♻️ আনব্যান: {uid}", callback_data=f"adm:unban:{uid}")])
-        rows.append([Btn("⬅️ ফিরে যান", callback_data="adm:ban")])
-        await edit(q, "🚫 ব্যান তালিকা (সর্বোচ্চ ৪০ জন)\n\n" +
-                   "\n\n".join(details) +
-                   "\n\n♻️ আনব্যান করতে নিচের ID বাটনে চাপ দিন:", Markup(rows))
-    elif act == "unban":
-        uid = int(d[2])
-        if uid in db["banned_users"]:
-            db["banned_users"].remove(uid)
-            save()
-        await edit(q, f"✅ User {uid} আনব্যান করা হয়েছে।",
-                   Markup([[Btn("⬅️ Ban / Unban", callback_data="adm:ban")],
-                           [Btn("🏠 অ্যাডমিন প্যানেল", callback_data="adm:home")]]))
-    elif act == "stats":
-        await edit(q, f"📊 ইউজার: {len(db['users'])}\n👮 অ্যাডমিন: {len(db['admins'])}\n"
-                      f"📢 চ্যানেল: {len(db['channels'])}", Markup([BACK]))
+async def usage(update, context):
+    await update.effective_message.reply_text(
+        "📘 TH Security & Admin Bot ব্যবহার:\n\n"
+        "1) Add Group চাপুন, বটকে গ্রুপে যোগ করে Admin করুন।\n"
+        "2) Add Channel দিয়ে চ্যানেলে Admin করুন; Channel-এ বট শুধু Join Request approve করবে।\n"
+        "3) গ্রুপে /bots লিখে Link Delete, Phrase Delete, Join Approval ও অন্যান্য সেটিং নিয়ন্ত্রণ করুন।\n"
+        "4) Private chat-এ /allmention লিখুন। বট প্রথমে মেসেজ চাইবে, তারপর গ্রুপ ও Mention style বেছে নেবে।\n"
+        "5) /stopmention দিয়ে চলমান Mention বন্ধ করুন।\n"
+        "6) একই সদস্য ৩ বার Link দিলে Admin-দের Private Alert যাবে।\n\n"
+        "গুরুত্বপূর্ণ: Bot API সম্পূর্ণ পুরোনো সদস্য তালিকা দেয় না। Mention হবে বটের tracked সদস্যদের।"
+    )
 
-async def admin_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    msg, u = update.effective_message, update.effective_user
-    # ১) রিপ্লাই → ইউজারের কাছে
-    if msg.reply_to_message:
-        uid = db["map"].get(f"{u.id}:{msg.reply_to_message.message_id}")
-        if uid:
-            try:
-                await msg.copy(uid); await msg.reply_text("✅ রিপ্লাই পাঠানো হয়েছে।", quote=True)
-            except Forbidden: await msg.reply_text("⚠️ ইউজার বট ব্লক করেছে।", quote=True)
-            except TelegramError as e: await msg.reply_text(f"⚠️ ব্যর্থ: {e}", quote=True)
-            return
-    state = ctx.user_data.get("state")
-    if not state: return
-    text = msg.text or ""
+async def support(update, context):
+    url = DB.get_config("support_url", "https://t.me/Trader_Himel_Official")
+    await update.effective_message.reply_text("📞 Support: " + url)
 
-    if state.startswith("set:"):
-        k = state[4:]
-        db["settings"][k] = "" if (k == "tag" and text.strip() == "-") else text.strip() if k == "tag" else text
-        save()
-        await msg.reply_text("✅ পরিবর্তন সেভ হয়েছে। /admin")
-    elif state.startswith("chtext:"):
-        i = int(state[7:])
-        if i < len(db["channels"]): db["channels"][i]["text"] = text; save()
-        await msg.reply_text("✅ বাটনের লেখা পরিবর্তন হয়েছে। /admin")
-    elif state == "ban_user":
-        value = text.strip()
-        if not value.isdigit():
-            return await msg.reply_text("❌ সঠিক সংখ্যার Telegram User ID দিন।")
-        target = int(value)
-        if target == OWNER_ID or target in db["admins"]:
-            return await msg.reply_text("❌ Owner বা Admin-কে এই প্যানেল থেকে ব্যান করা যাবে না।")
-        if target not in db["banned_users"]:
-            db["banned_users"].append(target)
-        # আগে থেকে পরিচিত না হলে Telegram থেকে তথ্য আনার চেষ্টা; ব্যর্থ হলে ID সংরক্ষিত থাকবে।
-        if str(target) not in db.get("user_profiles", {}):
-            try:
-                chat = await ctx.bot.get_chat(target)
-                db["user_profiles"][str(target)] = {
-                    "name": chat.full_name or "নাম পাওয়া যায়নি",
-                    "username": chat.username or ""
-                }
-            except TelegramError:
-                pass
-        save()
-        profile = db.get("user_profiles", {}).get(str(target), {})
-        display_name = profile.get("name") or "নাম পাওয়া যায়নি"
-        display_username = f"@{profile['username']}" if profile.get("username") else "Username নেই"
-        await msg.reply_text(
-            f"🚫 ইউজার ব্যান করা হয়েছে।\\n👤 {display_name}\\n🔗 {display_username}\\n🆔 {target}"
-            f"\\nসে আর বট ব্যবহার বা মেসেজ পাঠাতে পারবে।\\n/admin"
-        )
-        ctx.user_data.pop("state", None)
-    elif state == "deep_link_text":
-        if not text.strip():
-            return await msg.reply_text("❌ খালি লেখা দেওয়া যাবে না। আবার লিখুন অথবা /admin দিয়ে বাতিল করুন।")
-        key = secrets.token_urlsafe(5).replace("-", "").replace("_", "")[:8]
-        db["deep_links"][key] = {"text": text, "label": text[:40]}
-        save()
-        bot_username = (await ctx.bot.get_me()).username
-        link = f"https://t.me/{bot_username}?text={quote(text, safe='')}"
-        await msg.reply_text(
-            "✅ Deep Link তৈরি হয়েছে!\\n\\n"
-            "লিংক খুললে বটের চ্যাটে লেখাটি Draft হিসেবে বসবে। ইউজার নিজে Send করবে।\\n\\n"
-            f"{link}\\n\\n"
-            "নোট: Telegram-এর Draft Text লিংক সমর্থন অ্যাপ/ক্লায়েন্টের ভার্সন অনুযায়ী ভিন্ন হতে পারে।",
-            disable_web_page_preview=True
-        )
-        ctx.user_data.pop("state", None)
-        return
-    elif state == "add_channel":
-        ref = text.strip()
-        fo = msg.forward_origin
-        if fo is not None and getattr(fo, "chat", None): ref = fo.chat.id
-        elif ref.lstrip("-").isdigit(): ref = int(ref)
+async def my_chat_member(update, context):
+    cm = update.my_chat_member
+    if not cm: return
+    chat = cm.chat
+    status = cm.new_chat_member.status
+    if status in ("administrator", "member"):
+        DB.save_chat(chat.id, chat.title or chat.full_name or str(chat.id),
+                     chat.type, cm.from_user.id)
+    elif status in ("left", "kicked"):
+        DB.remove_chat(chat.id)
+
+async def member_update(update, context):
+    cm = update.chat_member
+    if not cm: return
+    if cm.new_chat_member.status in ("member", "administrator", "creator"):
+        u = cm.new_chat_member.user
+        DB.track(cm.chat.id, u.id, u.username, u.first_name, u.last_name)
+
+async def join_request(update, context):
+    req = update.chat_join_request
+    if not req: return
+    chat = req.chat
+    if DB.get_setting(chat.id, "join_approval", 1):
         try:
-            chat = await ctx.bot.get_chat(ref)
-            if chat.username:
-                link, private = f"https://t.me/{chat.username}", False
-            else:   # প্রাইভেট → জয়েন-রিকোয়েস্ট লিংক (বট অটো একসেপ্ট করবে)
-                inv = await ctx.bot.create_chat_invite_link(chat.id, creates_join_request=True, name="verify")
-                link, private = inv.invite_link, True
-            db["channels"].append({"id": chat.id, "title": chat.title, "link": link,
-                                   "private": private, "text": None, "style": "primary"}); save()
-            await msg.reply_text(f"✅ যোগ হয়েছে: {chat.title} ({'প্রাইভেট' if private else 'পাবলিক'})\n/admin")
-        except TelegramError as e:
-            await msg.reply_text(f"❌ ব্যর্থ: {e}\nবট চ্যানেলে অ্যাডমিন আছে কিনা দেখুন।")
-    elif state == "add_admin":
-        t = text.strip()
-        if t.isdigit():
-            if int(t) not in db["admins"]: db["admins"].append(int(t)); save()
-            await msg.reply_text(f"✅ নতুন অ্যাডমিন যোগ হয়েছে: {t}")
+            await context.bot.approve_chat_join_request(chat.id, req.from_user.id)
+            DB.track(chat.id, req.from_user.id, req.from_user.username,
+                     req.from_user.first_name, req.from_user.last_name)
+        except Exception as e:
+            LOG.warning("Join approval failed in %s: %s", chat.id, e)
+
+async def group_message(update, context):
+    msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
+    if not msg or not user or user.is_bot or chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return
+    if DB.is_banned(user.id):
+        return
+    if DB.get_setting(chat.id, "bot_paused", 0):
+        return
+    DB.track(chat.id, user.id, user.username, user.first_name, user.last_name)
+    if await chat_admin(chat.id, user.id, context):
+        return
+    text = msg.text or msg.caption or ""
+    # Custom phrase rules are case-insensitive substring matches.
+    matched = DB.match_phrase(chat.id, text)
+    link = bool(LINK_RE.search(text)) or any(e.type in ("url", "text_link")
+        for e in (msg.entities or []) + (msg.caption_entities or []))
+    if matched or (link and DB.get_setting(chat.id, "link_delete", 1)):
+        try: await msg.delete()
+        except Exception as e: LOG.warning("Delete failed: %s", e)
+        if link and DB.get_setting(chat.id, "link_delete", 1):
+            count = DB.strike(chat.id, user.id)
+            if count >= 3:
+                await alert_admins(context, chat, user, count)
+                DB.clear_strike(chat.id, user.id)
+    elif not link:
+        DB.clear_strike(chat.id, user.id)
+
+async def alert_admins(context, chat, user, count):
+    uname = "@" + user.username if user.username else "(no username)"
+    text = (f"⚠️ <b>Link violation alert</b>\nGroup: {html.escape(chat.title or str(chat.id))}\n"
+            f"Name: {html.escape(user.full_name)}\nUsername: {html.escape(uname)}\n"
+            f"ID: <code>{user.id}</code>\nCount: {count}\nPlease warn or remove this member.")
+    admins = set(OWNER_IDS)
+    try:
+        for m in await context.bot.get_chat_administrators(chat.id):
+            if not m.user.is_bot: admins.add(m.user.id)
+    except Exception: pass
+    for uid in admins:
+        try: await context.bot.send_message(uid, text, parse_mode=ParseMode.HTML)
+        except Exception: pass
+
+async def add_group(update, context):
+    if not await gate(update, context): return
+    me = await context.bot.get_me()
+    url = f"https://t.me/{me.username}?startgroup=add_group"
+    await update.effective_message.reply_text(
+        "➕ Add Group\nনিচের লিংকে গিয়ে গ্রুপ নির্বাচন করে বটকে Add করুন। এরপর Admin করে Delete Messages ও Pin Messages permission দিন।",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("➕ Select Group", url=url)]])
+    )
+
+async def add_channel(update, context):
+    if not await gate(update, context): return
+    await update.effective_message.reply_text(
+        "➕ Add Channel\nচ্যানেলের Settings → Administrators → Add Admin থেকে এই বটকে যোগ করুন। "
+        "Join Requests approve করার জন্য Invite Users / Manage Join Requests permission দিন। "
+        "বট Channel-এ শুধু Join Request approve করবে।"
+    )
+
+async def list_group_choices(chat_id, user_id, context, purpose):
+    chats = DB.list_chats("group")
+    rows = []
+    for cid, title, typ, added_by in chats:
+        if await chat_admin(cid, user_id, context):
+            rows.append([InlineKeyboardButton(title[:48], callback_data=f"{purpose}:{cid}")])
+    if not rows:
+        await context.bot.send_message(chat_id, "আপনার Admin থাকা কোনো registered group পাওয়া যায়নি। আগে Add Group দিয়ে বট যোগ করুন।")
+        return
+    await context.bot.send_message(chat_id, "গ্রুপ নির্বাচন করুন:", reply_markup=InlineKeyboardMarkup(rows))
+
+async def mention_start(update, context):
+    if not await gate(update, context): return
+    context.user_data["flow"] = "mention_text"
+    await update.effective_message.reply_text("কোন মেসেজের সঙ্গে Mention করবেন? সম্পূর্ণ লেখাটি পাঠান।")
+
+async def stopmention(update, context):
+    if update.effective_chat.type == ChatType.PRIVATE:
+        tasks = context.application.bot_data.setdefault("mention_tasks", {})
+        rows = []
+        for cid, task in list(tasks.items()):
+            if task.get("owner") == update.effective_user.id:
+                task["stop"].set()
+                rows.append(cid)
+        await update.effective_message.reply_text("⏹️ আপনার চলমান Mention বন্ধ করার অনুরোধ পাঠানো হয়েছে।")
+    else:
+        if not await chat_admin(update.effective_chat.id, update.effective_user.id, context): return
+        task = context.application.bot_data.setdefault("mention_tasks", {}).get(update.effective_chat.id)
+        if task: task["stop"].set()
+        await update.effective_message.reply_text("⏹️ Mention বন্ধ করা হয়েছে।")
+
+async def mention_style_menu(chat_id, context, group_id):
+    markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🎲 Random Emoji", callback_data=f"style:emoji:{group_id}")],
+        [InlineKeyboardButton("Telegram Name", callback_data=f"style:name:{group_id}")],
+        [InlineKeyboardButton("Username", callback_data=f"style:username:{group_id}")]
+    ])
+    await context.bot.send_message(chat_id, "কীভাবে Mention করবেন?", reply_markup=markup)
+
+async def bots_menu(update, context):
+    chat = update.effective_chat
+    if chat.type == ChatType.PRIVATE:
+        await update.effective_message.reply_text("গ্রুপে /bots কমান্ড দিন।")
+        return
+    if not await chat_admin(chat.id, update.effective_user.id, context): return
+    DB.save_chat(chat.id, chat.title or str(chat.id), chat.type, update.effective_user.id)
+    link = DB.get_setting(chat.id, "link_delete", 1)
+    join = DB.get_setting(chat.id, "join_approval", 1)
+    phrase = DB.phrases(chat.id)
+    text = (f"⚙️ <b>{html.escape(chat.title or 'Group')} settings</b>\n"
+            f"Link Delete: {'ON' if link else 'OFF'}\n"
+            f"Join Approval: {'ON' if join else 'OFF'}\n"
+            f"Delete phrases: {len(phrase)}")
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("Link Delete ON/OFF", callback_data=f"toggle:link:{chat.id}")],
+        [InlineKeyboardButton("Join Approval ON/OFF", callback_data=f"toggle:join:{chat.id}")],
+        [InlineKeyboardButton("➕ Add Delete Phrase", callback_data=f"phraseadd:{chat.id}")],
+        [InlineKeyboardButton("🗑 Manage Delete Phrases", callback_data=f"phrases:{chat.id}")]
+    ])
+    await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+async def callback(update, context):
+    q = update.callback_query
+    if DB.is_banned(q.from_user.id):
+        await q.answer("⛔ আপনার Bot access বন্ধ করা হয়েছে।", show_alert=True)
+        return
+    await q.answer()
+    data = q.data
+    if data == "verify":
+        if is_owner(q.from_user.id) or await verified(q.from_user.id, context):
+            await q.message.reply_text("✅ Verification successful!")
+            await send_home(q.message.chat_id, q.from_user, context)
         else:
-            return await msg.reply_text("❌ শুধু সংখ্যার আইডি দিন।")
-    elif state == "broadcast":
-        ok = fail = 0
-        status = await msg.reply_text("⏳ পাঠানো হচ্ছে...")
-        for uid in list(db["users"]):
-            try: await msg.copy(uid); ok += 1
-            except TelegramError: fail += 1
-            await asyncio.sleep(0.05)
-        await status.edit_text(f"📣 Broadcast শেষ\n✅ সফল: {ok}\n❌ ব্যর্থ: {fail}")
-    ctx.user_data.pop("state", None)
+            await q.answer("আগে চ্যানেলে Join করুন।", show_alert=True)
+        return
+    if data.startswith("mentiongroup:"):
+        cid = int(data.split(":")[1])
+        if not await chat_admin(cid, q.from_user.id, context):
+            await q.answer("এই গ্রুপে আপনার Admin permission নেই।", show_alert=True); return
+        context.user_data["mention_group"] = cid
+        await mention_style_menu(q.message.chat_id, context, cid)
+        return
+    if data.startswith("style:"):
+        _, style, cid = data.split(":")
+        cid = int(cid)
+        if not await chat_admin(cid, q.from_user.id, context):
+            await q.answer("Admin permission required", show_alert=True); return
+        context.user_data["mention_style"] = style
+        await run_mention(q.message.chat_id, q.from_user.id, cid, context)
+        await q.message.reply_text("✅ Mention শুরু হয়েছে। বন্ধ করতে /stopmention দিন।")
+        return
+    if data.startswith("toggle:"):
+        _, key, cid = data.split(":")
+        cid = int(cid)
+        if not await chat_admin(cid, q.from_user.id, context): return
+        setting = "link_delete" if key == "link" else "join_approval"
+        DB.set_setting(cid, setting, 0 if DB.get_setting(cid, setting, 1) else 1)
+        await q.message.reply_text(f"{key} setting: {'ON' if DB.get_setting(cid, setting, 1) else 'OFF'}")
+        return
+    if data.startswith("phraseadd:"):
+        cid = int(data.split(":")[1])
+        context.user_data["flow"] = "phrase_add"
+        context.user_data["phrase_chat"] = cid
+        await q.message.reply_text("যে শব্দ/বাক্য বা মেসেজের অংশ ডিলিট করতে চান সেটি পাঠান।")
+        return
+    if data.startswith("phrases:"):
+        cid = int(data.split(":")[1])
+        phrases = DB.phrases(cid)
+        if not phrases:
+            await q.message.reply_text("কোনো Delete Phrase নেই।"); return
+        rows = [[InlineKeyboardButton("🗑 " + p[:40], callback_data=f"phrasedel:{cid}:{pid}")]
+                for pid, p in phrases]
+        await q.message.reply_text("ডিলিট করতে Phrase নির্বাচন করুন:", reply_markup=InlineKeyboardMarkup(rows))
+        return
+    if data.startswith("phrasedel:"):
+        _, cid, pid = data.split(":")
+        if await chat_admin(int(cid), q.from_user.id, context):
+            DB.delete_phrase(int(pid))
+            await q.message.reply_text("Phrase মুছে ফেলা হয়েছে।")
+        return
+    if data.startswith("admin:") and is_owner(q.from_user.id):
+        key = data.split(":")[1]
+        if key == "stats":
+            chats = DB.list_chats("group")
+            users = DB.users()
+            admins = sorted(OWNER_IDS | extra_admin_ids())
+            await q.message.reply_text(
+                f"📊 <b>Bot Statistics</b>\\nRegistered users: <b>{len(users)}</b>\\n"
+                f"Registered groups: <b>{len(chats)}</b>\\nBot admins: <b>{len(admins)}</b>",
+                parse_mode=ParseMode.HTML)
+            return
+        if key == "groups":
+            chats = DB.list_chats("group")
+            if not chats:
+                await q.message.reply_text("এখনো কোনো গ্রুপ যুক্ত হয়নি।"); return
+            rows = []
+            for cid, title, typ, added_by in chats:
+                paused = DB.get_setting(cid, "bot_paused", 0)
+                rows.append([InlineKeyboardButton(
+                    f"{'⏸' if paused else '🟢'} {title[:32]}",
+                    callback_data=f"admin:group:{cid}")])
+            await q.message.reply_text("যুক্ত গ্রুপসমূহ (চাপ দিলে ON/OFF):",
+                                       reply_markup=InlineKeyboardMarkup(rows))
+            return
+        if key == "admins":
+            ids = sorted(OWNER_IDS | extra_admin_ids())
+            lines = [f"{i+1}. <code>{uid}</code>{' (Owner)' if uid in OWNER_IDS else ''}" for i,uid in enumerate(ids)]
+            await q.message.reply_text("👮 <b>Bot Admins</b>\\n" + ("\\n".join(lines) if lines else "কেউ নেই"),
+                                       parse_mode=ParseMode.HTML)
+            return
+        if key in ("addadmin", "deladmin", "ban", "unban"):
+            if not is_root(q.from_user.id):
+                await q.answer("শুধু মূল Owner এই কাজ করতে পারবেন।", show_alert=True); return
+            prompts = {"addadmin":"নতুন Admin-এর Telegram numeric ID পাঠান:",
+                       "deladmin":"যে Admin বাদ দেবেন তার Telegram ID পাঠান:",
+                       "ban":"যে User-কে Ban করবেন তার Telegram ID পাঠান:",
+                       "unban":"যে User-কে Unban করবেন তার Telegram ID পাঠান:"}
+            context.user_data["owner_flow"] = key
+            await q.message.reply_text(prompts[key])
+            return
+        if key == "group":
+            cid = int(data.split(":")[2])
+            paused = DB.get_setting(cid, "bot_paused", 0)
+            DB.set_setting(cid, "bot_paused", 0 if paused else 1)
+            await q.message.reply_text(f"গ্রুপ {cid}: Bot কাজ {'চালু' if paused else 'বন্ধ'} করা হয়েছে।")
+            return
+        await admin_action(q, context, key)
 
-async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if is_admin(update.effective_user.id): await admin_message(update, ctx)
-    else: await user_message(update, ctx)
+async def run_mention(private_chat_id, owner_id, group_id, context):
+    members = DB.members(group_id)
+    stop = asyncio.Event()
+    tasks = context.application.bot_data.setdefault("mention_tasks", {})
+    old = tasks.get(group_id)
+    if old: old["stop"].set()
+    announcement = context.user_data.get("mention_text", "")
+    style = context.user_data.get("mention_style", "name")
+    async def worker():
+        try:
+            if not members:
+                posted = await context.bot.send_message(group_id, announcement)
+                try: await posted.pin(disable_notification=True)
+                except Exception: pass
+                await context.bot.send_message(private_chat_id, "এই গ্রুপে এখনো tracked member পাওয়া যায়নি।")
+                return
+            for i in range(0, len(members), 5):
+                if stop.is_set() or DB.get_setting(group_id, "bot_paused", 0):
+                    break
+                chunks = []
+                for uid, username, first, last in members[i:i+5]:
+                    name = " ".join(x for x in (first, last) if x).strip() or f"User {uid}"
+                    if style == "username" and username:
+                        chunks.append("@" + username)
+                    else:
+                        label = name
+                        if style == "emoji": label = random.choice(EMOJIS) + " " + label
+                        chunks.append(f'<a href="tg://user?id={uid}">{html.escape(label)}</a>')
+                try:
+                    posted = await context.bot.send_message(
+                        group_id, announcement + "\n\n" + " ".join(chunks),
+                        parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+                    if i == 0:
+                        try: await posted.pin(disable_notification=True)
+                        except Exception as e: LOG.warning("Pin failed: %s", e)
+                except Exception as e: LOG.warning("Mention batch error: %s", e)
+                await asyncio.sleep(float(os.getenv("MENTION_DELAY", "1.5")))
+            if not stop.is_set():
+                await context.bot.send_message(private_chat_id, "✅ Tracked members mention completed.")
+        finally:
+            tasks.pop(group_id, None)
+    tasks[group_id] = {"owner": owner_id, "stop": stop}
+    context.application.create_task(worker())
 
-# ---------- Render/Koyeb এর জন্য ছোট ওয়েব সার্ভার ----------
-class Ping(BaseHTTPRequestHandler):
-    def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b"OK")
-    def log_message(self, *a): pass
+async def text_flow(update, context):
+    if update.effective_chat.type != ChatType.PRIVATE: return
+    text = update.effective_message.text or ""
+    labels = {
+        DB.get_config("menu_add_group", "➕ Add Group"): add_group,
+        DB.get_config("menu_add_channel", "➕ Add Channel"): add_channel,
+        DB.get_config("menu_usage", "◑ Bot Usage"): usage,
+        DB.get_config("menu_support", "📞 24/7 Support"): support,
+    }
+    if text in labels:
+        await labels[text](update, context)
+        return
+    flow = context.user_data.get("flow")
+    if not flow: return
+    if flow == "mention_text":
+        context.user_data["mention_text"] = text
+        context.user_data["flow"] = None
+        await update.effective_message.reply_text("মেসেজ সংরক্ষিত। এখন গ্রুপ নির্বাচন করুন।")
+        await list_group_choices(update.effective_chat.id, update.effective_user.id, context, "mentiongroup")
+    elif flow == "phrase_add":
+        cid = context.user_data.get("phrase_chat")
+        if cid and await chat_admin(cid, update.effective_user.id, context):
+            DB.add_phrase(cid, text)
+            await update.effective_message.reply_text("✅ Delete Phrase সংরক্ষণ করা হয়েছে।")
+        context.user_data["flow"] = None
 
-def keep_alive():
-    port = int(os.getenv("PORT", "8080"))
-    threading.Thread(target=HTTPServer(("0.0.0.0", port), Ping).serve_forever, daemon=True).start()
+async def admin_panel(update, context):
+    if not is_owner(update.effective_user.id): return
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("Set Verification Channel", callback_data="admin:verify_channel")],
+        [InlineKeyboardButton("Set Verification Invite Link", callback_data="admin:verify_link")],
+        [InlineKeyboardButton("Set Verification Text", callback_data="admin:verify_text")],
+        [InlineKeyboardButton("Set Welcome Text", callback_data="admin:welcome_text")],
+        [InlineKeyboardButton("Set Verify Button Text", callback_data="admin:verify_button")],
+        [InlineKeyboardButton("Set Support URL", callback_data="admin:support_url")],
+        [InlineKeyboardButton("Edit Add Group Button", callback_data="admin:menu_add_group")],
+        [InlineKeyboardButton("Edit Add Channel Button", callback_data="admin:menu_add_channel")],
+        [InlineKeyboardButton("Edit Bot Usage Button", callback_data="admin:menu_usage")],
+        [InlineKeyboardButton("Edit Support Button", callback_data="admin:menu_support")],
+        [InlineKeyboardButton("User Broadcast", callback_data="admin:user_broadcast")],
+        [InlineKeyboardButton("Group Broadcast", callback_data="admin:group_broadcast")],
+        [InlineKeyboardButton("📊 Bot Statistics", callback_data="admin:stats")],
+        [InlineKeyboardButton("👥 Connected Groups / Pause Bot", callback_data="admin:groups")],
+        [InlineKeyboardButton("👮 Admin List", callback_data="admin:admins")],
+        [InlineKeyboardButton("➕ Add Admin", callback_data="admin:addadmin"),
+         InlineKeyboardButton("➖ Remove Admin", callback_data="admin:deladmin")],
+        [InlineKeyboardButton("⛔ Ban User", callback_data="admin:ban"),
+         InlineKeyboardButton("✅ Unban User", callback_data="admin:unban")]
+    ])
+    await update.effective_message.reply_text(
+        f"🛠 TH Security & Admin Bot — Admin Panel\\n"
+        f"Users: {len(DB.users())} | Groups: {len(DB.list_chats('group'))} | "
+        f"Admins: {len(OWNER_IDS | extra_admin_ids())}", reply_markup=kb)
 
-def main():
-    if not TOKEN: raise SystemExit("BOT_TOKEN সেট করুন")
-    keep_alive()
+async def admin_action(q, context, key):
+    prompts = {
+        "verify_channel": "Verification channel-এর @username বা numeric chat ID পাঠান:",
+        "verify_link": "Private verification channel-এর invite link পাঠান:",
+        "verify_text": "নতুন Verification message পাঠান:",
+        "welcome_text": "নতুন Welcome message পাঠান:",
+        "verify_button": "Verification Join button-এর নতুন লেখা পাঠান:",
+        "support_url": "Support URL পাঠান:",
+        "menu_add_group": "Add Group বাটনের নতুন লেখা পাঠান:",
+        "menu_add_channel": "Add Channel বাটনের নতুন লেখা পাঠান:",
+        "menu_usage": "Bot Usage বাটনের নতুন লেখা পাঠান:",
+        "menu_support": "24/7 Support বাটনের নতুন লেখা পাঠান:",
+        "user_broadcast": "সব verified bot users-কে পাঠানোর Broadcast message দিন:",
+        "group_broadcast": "সব registered groups-এ পাঠানোর Broadcast message দিন:"
+    }
+    context.user_data["owner_flow"] = key
+    await q.message.reply_text(prompts[key])
+
+async def owner_text(update, context):
+    if not is_owner(update.effective_user.id): return
+    key = context.user_data.get("owner_flow")
+    if not key: return
+    value = update.effective_message.text or ""
+    if key in ("addadmin", "deladmin", "ban", "unban"):
+        if not value.strip().isdigit():
+            await update.effective_message.reply_text("সঠিক numeric Telegram ID দিন।")
+            return
+        target = int(value.strip())
+        if key == "addadmin":
+            if target in OWNER_IDS:
+                await update.effective_message.reply_text("এই ID ইতিমধ্যে Owner।")
+            else:
+                ids = extra_admin_ids(); ids.add(target); save_extra_admins(ids)
+                await update.effective_message.reply_text(f"✅ Admin যোগ হয়েছে: {target}")
+        elif key == "deladmin":
+            ids = extra_admin_ids()
+            if target in ids:
+                ids.remove(target); save_extra_admins(ids)
+                await update.effective_message.reply_text(f"✅ Admin বাদ দেওয়া হয়েছে: {target}")
+            else:
+                await update.effective_message.reply_text("এই ID অতিরিক্ত Admin তালিকায় নেই।")
+        elif key == "ban":
+            DB.ban_user(target, update.effective_user.id, "Owner panel")
+            await update.effective_message.reply_text(f"⛔ User Ban করা হয়েছে: {target}")
+        elif key == "unban":
+            DB.unban_user(target)
+            await update.effective_message.reply_text(f"✅ User Unban করা হয়েছে: {target}")
+    elif key == "user_broadcast":
+        sent = 0
+        for uid in DB.users():
+            try: await context.bot.send_message(uid, value); sent += 1
+            except Exception: pass
+        await update.effective_message.reply_text(f"User broadcast complete: {sent}")
+    elif key == "group_broadcast":
+        sent = 0
+        for cid, *_ in DB.list_chats("group"):
+            try: await context.bot.send_message(cid, value); sent += 1
+            except Exception: pass
+        await update.effective_message.reply_text(f"Group broadcast complete: {sent}")
+    else:
+        DB.set_config(key, value)
+        await update.effective_message.reply_text("✅ Setting updated.")
+    context.user_data["owner_flow"] = None
+
+async def help_cmd(update, context):
+    await update.effective_message.reply_text(
+        "/start - Start\n/allmention - Start mention wizard (private)\n"
+        "/stopmention - Stop mention\n/bots - Group settings\n"
+        "/admin - Owner panel\n/linkon /linkoff - Link moderation\n"
+        "/joinon /joinoff - Join request approval\n/status - Group status"
+    )
+
+async def link_toggle(update, context, enabled):
+    chat = update.effective_chat
+    if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP) or not await chat_admin(chat.id, update.effective_user.id, context): return
+    DB.set_setting(chat.id, "link_delete", int(enabled))
+    await update.effective_message.reply_text("Link Delete " + ("ON" if enabled else "OFF"))
+
+async def linkon(u,c): await link_toggle(u,c,True)
+async def linkoff(u,c): await link_toggle(u,c,False)
+async def joinon(u,c):
+    chat=u.effective_chat
+    if chat.type in (ChatType.GROUP,ChatType.SUPERGROUP) and await chat_admin(chat.id,u.effective_user.id,c):
+        DB.set_setting(chat.id,"join_approval",1); await u.effective_message.reply_text("Join Approval ON")
+async def joinoff(u,c):
+    chat=u.effective_chat
+    if chat.type in (ChatType.GROUP,ChatType.SUPERGROUP) and await chat_admin(chat.id,u.effective_user.id,c):
+        DB.set_setting(chat.id,"join_approval",0); await u.effective_message.reply_text("Join Approval OFF")
+async def status(update, context):
+    c=update.effective_chat
+    await update.effective_message.reply_text(
+        f"Link Delete: {'ON' if DB.get_setting(c.id,'link_delete',1) else 'OFF'}\n"
+        f"Join Approval: {'ON' if DB.get_setting(c.id,'join_approval',1) else 'OFF'}\n"
+        f"Tracked members: {DB.count_members(c.id)}"
+    )
+
+async def main():
+    if not TOKEN: raise RuntimeError("BOT_TOKEN is missing in .env")
     app = Application.builder().token(TOKEN).build()
-    app.add_handler(CommandHandler("start", start, filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("admin", admin_cmd, filters.ChatType.PRIVATE))
-    app.add_handler(CallbackQueryHandler(verify_cb, pattern="^verify$"))
-    app.add_handler(CallbackQueryHandler(admin_cb, pattern="^adm:"))
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("allmention", mention_start))
+    app.add_handler(CommandHandler("stopmention", stopmention))
+    app.add_handler(CommandHandler("bots", bots_menu))
+    app.add_handler(CommandHandler("admin", admin_panel))
+    app.add_handler(CommandHandler("linkon", linkon))
+    app.add_handler(CommandHandler("linkoff", linkoff))
+    app.add_handler(CommandHandler("joinon", joinon))
+    app.add_handler(CommandHandler("joinoff", joinoff))
+    app.add_handler(CommandHandler("status", status))
     app.add_handler(ChatJoinRequestHandler(join_request))
-    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND & ~filters.StatusUpdate.ALL, on_message))
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    app.add_handler(ChatMemberHandler(my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(ChatMemberHandler(member_update, ChatMemberHandler.CHAT_MEMBER))
+    app.add_handler(CallbackQueryHandler(callback))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, owner_text), group=0)
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, text_flow), group=1)
+    app.add_handler(MessageHandler(filters.ChatType.GROUPS & ~filters.COMMAND, group_message))
+    app.add_error_handler(lambda u,c: LOG.exception("Unhandled bot error", exc_info=c.error))
+    await app.initialize()
+    await app.start()
+    await app.updater.start_polling(allowed_updates=Update.ALL_TYPES)
+    LOG.info("TH Security & Admin Bot is running")
+    await asyncio.Event().wait()
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
